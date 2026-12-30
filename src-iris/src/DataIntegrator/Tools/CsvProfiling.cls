@@ -31,6 +31,8 @@ Method ListCsvFiles() As %String
             Return "ERROR: " _ $System.Status.GetErrorText(sc)
         }
         While rs.Next() {
+            // repaired copies (CsvRepair) are not sources of their own
+            Continue:##class(DataIntegrator.Tools.CsvRepair).IsDerived(rs.Get("ItemName"))
             Do files.%Push({"name": (rs.Get("ItemName")), "size": (rs.Get("Size"))})
         }
         Return {"directory": (..Directory), "files": (files)}.%ToJSON()
@@ -111,17 +113,7 @@ Method InferCsvTypes(fileName As %String) As %String
         If $Extract(header, 1, 3) = $Char(239, 187, 191) {
             Set header = $Extract(header, 4, *)
         }
-        Set delim = ","
-        Set bestCount = 0
-        For d = ",", ";", "|", $Char(9) {
-            // count the separators that are actually SEPARATORS, not the ones
-            // sitting inside a quoted value
-            Set c = ..SplitAll(header, d, .probe) - 1
-            If c > bestCount {
-                Set delim = d
-                Set bestCount = c
-            }
-        }
+        Set delim = ..DetectSeparator(header)
         Set colCount = ..SplitAll(header, delim, .headFld)
         // type codes per column: 1=INTEGER 2=NUMERIC 3=DATE 4=VARCHAR
         For c = 1:1:colCount {
@@ -165,7 +157,8 @@ Method InferCsvTypes(fileName As %String) As %String
         For c = 1:1:colCount {
             Set colName = ..SafeColumnName($Get(headFld(c)), c)
             Set sqlType = $Case(type(c),
-                1: "INTEGER",
+                // INTEGER is 32-bit: a 14-digit CNPJ rejected 1,617 rows
+                1: $Select(maxLen(c) > 9: "BIGINT", 1: "INTEGER"),
                 2: "NUMERIC(18,4)",
                 3: "DATE",
                 4: "TIMESTAMP",
@@ -178,6 +171,21 @@ Method InferCsvTypes(fileName As %String) As %String
     } Catch ex {
         Return "ERROR: " _ ex.DisplayString()
     }
+}
+
+/// The separator a header line uses: whichever of , ; | TAB splits it into the
+/// most fields. Separators inside a quoted value do not count.
+ClassMethod DetectSeparator(header As %String) As %String [ Internal ]
+{
+    Set delim = ",", bestCount = 0
+    For d = ",", ";", "|", $Char(9) {
+        Set c = ..SplitAll(header, d, .probe) - 1
+        If c > bestCount {
+            Set delim = d
+            Set bestCount = c
+        }
+    }
+    Return delim
 }
 
 /// Shared open/validate. Returns "" and the stream by reference, or an error.
@@ -215,26 +223,39 @@ Method OpenCsv(fileName As %String, Output stream As %Stream.FileCharacter) As %
 /// it wrong for the header while the data rows were parsed correctly.
 ClassMethod SplitAll(line As %String, delim As %String, Output fld) As %Integer [ Internal ]
 {
+    // Same rules as a character loop (a quote toggles quoting, "" inside
+    // quotes is one quote), but jumping between quotes and separators with
+    // $Find: a character loop took 12s over a 60MB file of long text rows.
     Kill fld
-    Set col = 1, cur = "", inQuote = 0
-    Set j = 1, len = $Length(line)
-    While j <= len {
-        Set ch = $Extract(line, j)
-        If ch = """" {
-            If inQuote && ($Extract(line, j + 1) = """") {
-                Set cur = cur _ """"
-                Set j = j + 1
-            } Else {
-                Set inQuote = 'inQuote
+    Set col = 1, cur = "", inQuote = 0, p = 1, len = $Length(line), nq = -1
+    While p <= len {
+        If inQuote {
+            Set q = $Find(line, """", p)
+            If q = 0 {
+                Set cur = cur _ $Extract(line, p, *), p = len + 1
+                Quit
             }
-        } ElseIf (ch = delim) && 'inQuote {
-            Set fld(col) = cur
-            Set col = col + 1
-            Set cur = ""
+            Set cur = cur _ $Extract(line, p, q - 2)
+            If $Extract(line, q) = """" {
+                Set cur = cur _ """", p = q + 1
+            } Else {
+                Set inQuote = 0, p = q
+            }
+            Set nq = -1
         } Else {
-            Set cur = cur _ ch
+            // the next quote, found once and reused until it is passed
+            If (nq = -1) || ((nq '= 0) && (nq - 1 < p)) {
+                Set nq = $Find(line, """", p)
+            }
+            Set d = $Find(line, delim, p)
+            If (d '= 0) && ((nq = 0) || (d < nq)) {
+                Set fld(col) = cur _ $Extract(line, p, d - 2), col = col + 1, cur = "", p = d
+            } ElseIf nq '= 0 {
+                Set cur = cur _ $Extract(line, p, nq - 2), inQuote = 1, p = nq
+            } Else {
+                Set cur = cur _ $Extract(line, p, *), p = len + 1
+            }
         }
-        Set j = j + 1
     }
     Set fld(col) = cur
     Return col
@@ -249,26 +270,7 @@ ClassMethod SplitCsvLine(line As %String, delim As %String, Output fld, colCount
         }
         Quit
     }
-    Set col = 1, cur = "", inQuote = 0, len = $Length(line)
-    For j = 1:1:len {
-        Set ch = $Extract(line, j)
-        If ch = """" {
-            // "" inside a quoted field is one literal quote
-            If inQuote && ($Extract(line, j + 1) = """") {
-                Set cur = cur _ """"
-                Set j = j + 1
-            } Else {
-                Set inQuote = 'inQuote
-            }
-        } ElseIf (ch = delim) && 'inQuote {
-            Set fld(col) = cur
-            Set col = col + 1
-            Set cur = ""
-        } Else {
-            Set cur = cur _ ch
-        }
-    }
-    Set fld(col) = cur
+    Do ..SplitAll(line, delim, .fld)
     Quit
 }
 
@@ -313,8 +315,14 @@ ClassMethod InferValueType(v As %String) As %Integer [ Internal, Private ]
     }
     // optional leading minus: the cancellation rows carry Quantity -1, and
     // without it a column of negative whole numbers degrades to NUMERIC(18,4)
+    // Digits with a leading zero are a code (CNPJ, CEP, "007"), not a number:
+    // a numeric column would silently drop the zero.
+    If v ? 1"0"1.N {
+        Return 5
+    }
     If v ? .1"-"1.N {
-        Return 1
+        // past BIGINT's range there is no integer type that holds it
+        Return $Select($Length(v) > 18: 5, 1: 1)
     }
     If $IsValidNum(v) {
         Return 2

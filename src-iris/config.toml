@@ -8,7 +8,7 @@ pool   = { min = 2, max = 10 }
 # /mcp/irisaihub is the fixed endpoint the MCP Tools tab publishes to. Its
 # tool list is regenerated in place on every publish, so this line never
 # needs to change again - only a client reconnect picks up new tools.
-endpoints = [{ path = "/mcp/teste1" }, { path = "/mcp/irisaihub" }]
+endpoints = [{ path = "/mcp/irisaihub" }]
 
 [logging]
 level  = "debug"

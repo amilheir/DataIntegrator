@@ -12,7 +12,7 @@ Class DataIntegrator.KG.Ingest Extends %RegisteredObject
 /// A VARCHAR has to be at least this wide to be a candidate for prose.
 ///
 /// Only a cheap PRE-filter, and deliberately generous. Declared width is a weak
-/// signal both ways: a transform-built table types every column VARCHAR(4000)
+/// signal both ways: a layer table types every text column at the IRIS maximum
 /// however short its values, while a bulk-ingested file is typed from its actual
 /// content - which made a column of real 178-character feedback fail a 200
 /// threshold and vanish from the picker. The honest measurement of "is this
@@ -35,6 +35,12 @@ Parameter BATCHROWS = 32;
 /// 4 rows keeps the worst measured case (~40 s/chunk) at ~160 s, inside the
 /// ceiling with room to spare. Batches are cheap to add: each one commits.
 Parameter EXTRACTBATCHROWS = 4;
+
+/// How long one RunBatch call keeps going, in seconds. Within a call each batch
+/// is embedded while the previous one is being stored; a call that did a single
+/// batch would leave the GPU idle for every store and every browser round-trip.
+/// Far below the Web Gateway's ceiling, and progress is polled separately.
+Parameter BUDGETSECS = 20;
 
 /// Default characters per chunk. High on purpose: a product description or a
 /// feedback comment is one chunk, and the splitter only earns its keep on logs
@@ -312,7 +318,12 @@ ClassMethod ValidateKeyColumns(schema As %String, bare As %String, keyCols As %S
     Return ""
 }
 
-/// One batch of work. Returns the corpus status. Call until `done` is true.
+/// Work for up to BUDGETSECS (one batch only when extracting the graph).
+/// Returns the corpus status. Call until `done` is true.
+///
+/// The GPU is the bottleneck, so it is kept fed: while batch n is being stored,
+/// batch n+1 is already being embedded by a work-queue process. Each batch is
+/// still stored, and the cursor advanced, strictly in order.
 ClassMethod RunBatch(corpusId As %String) As %DynamicObject
 {
     // One batch at a time per corpus: an auto-refresh firing on a 5-minute poll
@@ -322,6 +333,7 @@ ClassMethod RunBatch(corpusId As %String) As %DynamicObject
     If '$Test {
         Return {"error": "this corpus is already being ingested"}
     }
+    Set locked = 1
     Try {
         Set c = ..Corpus(corpusId)
         If '$IsObject(c) || (c.%Get("error", "") '= "") {
@@ -342,50 +354,157 @@ ClassMethod RunBatch(corpusId As %String) As %DynamicObject
                 "UPDATE ETLW_KG.Corpus SET rowsIngested = 0 WHERE %ID = ?", corpusId)
             Set c = ..Corpus(corpusId)
         }
-        Set incremental = (c.%Get("ingestMode", "") = "incremental")
 
+        Set deadline = $ZHorolog + ..#BUDGETSECS
         Set remaining = c.rowsRequested - c.rowsIngested
         If remaining <= 0 {
             Do ..Finish(corpusId, "complete", "ingested " _ c.rowsIngested _ " rows")
             Lock -^DataIntegrator.KGLock(corpusId)
             Return ..Status(corpusId)
         }
-        Set batch = $Select(''c.extractGraph: ..#EXTRACTBATCHROWS, 1: ..#BATCHROWS)
-        Set take = $Select(remaining < batch: remaining, 1: batch)
-
         Do ..Mark(corpusId, "running", "reading rows")
-        Set rows = ..ReadRows(c, take, .readErr)
-        If readErr '= "" {
-            Do ..Finish(corpusId, "failed", readErr)
+        Set slice = ..Prepare(corpusId, c, remaining)
+        Kill queue
+        For {
+            If slice.err '= "" {
+                Do ..Finish(corpusId, "failed", slice.err)
+                Quit
+            }
+            If slice.rows = 0 {
+                Do ..Finish(corpusId, "complete", $Select(
+                    slice.incremental: "up to date - embedded " _ +..Corpus(corpusId).%Get("rowsIngested", 0) _ " new or changed row(s)",
+                    1: "no more rows with text to embed"))
+                Quit
+            }
+            Set err = ..Vectors(slice, .queue, .vectors)
+            If err '= "" {
+                Do ..Finish(corpusId, "failed", err)
+                Quit
+            }
+            // Start the next batch before storing this one.
+            Set remaining = remaining - slice.done
+            Set more = ('c.extractGraph) && ($ZHorolog < deadline) && (remaining > 0)
+            If more {
+                Set next = ..Prepare(corpusId, c, remaining)
+                Do ..EmbedAhead(next, .queue)
+            }
+            // The corpus can be deleted between batches (Clear all, or the
+            // presenter control). Writing into it would resurrect rows under an
+            // id nothing points at any more.
+            Set err = ..Store(corpusId, c, slice, vectors)
+            If err '= "" {
+                Do ..Finish(corpusId, "failed", err)
+                Quit
+            }
+            If 'more {
+                Quit
+            }
+            // Let a delete that is waiting for this corpus in between batches,
+            // then make sure the corpus is still the one this loop left behind.
             Lock -^DataIntegrator.KGLock(corpusId)
-            Return ..Status(corpusId)
+            Set locked = 0
+            Lock +^DataIntegrator.KGLock(corpusId):5
+            If '$Test {
+                Quit
+            }
+            Set locked = 1
+            Set now = ..Corpus(corpusId)
+            If (now.%Get("status", "") '= "running") || (now.%Get("lastRowId", "") '= slice.lastRowId) {
+                Quit
+            }
+            Set slice = next
         }
-        If rows.%Size() = 0 {
-            Do ..Finish(corpusId, "complete", $Select(
-                incremental: "up to date - embedded " _ c.rowsIngested _ " new or changed row(s)",
-                1: "no more rows with text to embed"))
+        Do ..DropAhead(.queue)
+        If locked {
             Lock -^DataIntegrator.KGLock(corpusId)
-            Return ..Status(corpusId)
         }
-
-        Set err = ..EmbedAndStore(corpusId, c, rows)
-        // The corpus can be deleted between batches (Clear all, or the presenter
-        // control). Writing the rest of this batch into it would resurrect rows
-        // under an id nothing points at any more.
         If '..Exists(corpusId) {
-            Lock -^DataIntegrator.KGLock(corpusId)
             Return {"id": (corpusId), "status": "cancelled", "done": 1,
                     "statusDetail": "the knowledge base was deleted while it was being built"}
         }
-        Lock -^DataIntegrator.KGLock(corpusId)
-        If err '= "" {
-            Do ..Finish(corpusId, "failed", err)
-        }
         Return ..Status(corpusId)
     } Catch ex {
-        Lock -^DataIntegrator.KGLock(corpusId)
+        Do ..DropAhead(.queue)
+        If locked {
+            Lock -^DataIntegrator.KGLock(corpusId)
+        }
         Do ..Finish(corpusId, "failed", ex.DisplayString())
         Return ..Status(corpusId)
+    }
+}
+
+/// Start embedding a slice in a work-queue process; Vectors() collects it. If no
+/// worker can be had, `queue` stays undefined and Vectors() embeds in this
+/// process, so losing the worker costs speed and nothing else.
+ClassMethod EmbedAhead(slice As %DynamicObject, Output queue) [ Internal ]
+{
+    Kill queue
+    If (slice.err '= "") || (slice.texts.%Size() = 0) {
+        Return
+    }
+    // Texts and vectors are too big for work-queue arguments.
+    Set token = $Increment(^IRIS.Temp.DataIntegratorKG)
+    For i = 0:1:(slice.texts.%Size() - 1) {
+        Set ^IRIS.Temp.DataIntegratorKG(token, "text", i) = slice.texts.%Get(i)
+    }
+    Set mgr = ##class(%SYSTEM.WorkMgr).%New("", 1)
+    If $IsObject(mgr) && $$$ISOK(mgr.Queue("##class(DataIntegrator.KG.Ingest).EmbedWorker", token)) {
+        Set queue = token, queue("mgr") = mgr
+    } Else {
+        Kill ^IRIS.Temp.DataIntegratorKG(token)
+    }
+}
+
+/// The work-queue side of EmbedAhead.
+ClassMethod EmbedWorker(token As %Integer) As %Status [ Internal ]
+{
+    Set texts = [], i = ""
+    For {
+        Set i = $Order(^IRIS.Temp.DataIntegratorKG(token, "text", i), 1, text)
+        If i = "" {
+            Quit
+        }
+        Do texts.%Push(text)
+    }
+    Set err = ##class(DataIntegrator.KG.Embedder).Embed(texts, .vectors)
+    If err = "" {
+        For i = 0:1:(vectors.%Size() - 1) {
+            Set ^IRIS.Temp.DataIntegratorKG(token, "vector", i) = vectors.%Get(i)
+        }
+    }
+    Set ^IRIS.Temp.DataIntegratorKG(token, "err") = err
+    Return $$$OK
+}
+
+/// The vectors for a slice: collected from the worker if EmbedAhead started one,
+/// embedded here otherwise. Returns "" or the reason.
+ClassMethod Vectors(slice As %DynamicObject, ByRef queue, Output vectors As %DynamicArray) As %String [ Internal ]
+{
+    Set vectors = []
+    If '$Data(queue) {
+        Return ##class(DataIntegrator.KG.Embedder).Embed(slice.texts, .vectors)
+    }
+    Set sc = queue("mgr").Sync()
+    Set err = $Get(^IRIS.Temp.DataIntegratorKG(queue, "err"),
+        "the embedding worker ended without a result: " _ $Select($$$ISERR(sc): $System.Status.GetErrorText(sc), 1: "no error reported"))
+    If err = "" {
+        For i = 0:1:(slice.texts.%Size() - 1) {
+            Do vectors.%Push(^IRIS.Temp.DataIntegratorKG(queue, "vector", i))
+        }
+    }
+    Do ..DropAhead(.queue)
+    Return err
+}
+
+/// Forget an EmbedAhead, finished or not.
+ClassMethod DropAhead(ByRef queue) [ Internal ]
+{
+    If $Data(queue) {
+        // Closing the manager first stops a worker that would otherwise write
+        // its vectors after the Kill.
+        Set token = queue
+        Kill queue
+        Kill ^IRIS.Temp.DataIntegratorKG(token)
     }
 }
 
@@ -444,9 +563,13 @@ ClassMethod ReadRows(c As %DynamicObject, take As %Integer, Output err As %Strin
     Return out
 }
 
-/// Chunk, embed as one batch, write chunks, then optionally extract the graph.
-ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %DynamicArray) As %String [ Internal ]
+/// Read the next rows and chunk them. Writes nothing, so a slice that is never
+/// stored leaves no trace. Moves c.lastRowId past the rows it read, which is how
+/// the next call continues from there before this slice is stored.
+ClassMethod Prepare(corpusId As %String, c As %DynamicObject, remaining As %Integer) As %DynamicObject [ Internal ]
 {
+    Set batch = $Select(''c.extractGraph: ..#EXTRACTBATCHROWS, 1: ..#BATCHROWS)
+    Set rows = ..ReadRows(c, $Select(remaining < batch: remaining, 1: batch), .readErr)
     Set chunkChars = +c.chunkChars
     If chunkChars < 200 {
         Set chunkChars = ..#CHUNKCHARS
@@ -456,7 +579,7 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
     Set texts = [], meta = []
     Set lastRowId = +c.lastRowId
     Set iter = rows.%GetIterator()
-    Set skipped = 0, unchanged = 0, replaced = 0
+    Set unchanged = 0, embedded = 0, stale = []
     Set incremental = (c.%Get("ingestMode", "") = "incremental")
     While iter.%GetNext(, .row) {
         If row.rowId > lastRowId {
@@ -464,7 +587,6 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
         }
         Set text = $ZStrip(row.text, "<>W")
         If $Length(text) < ..#MINCHARS {
-            Set skipped = skipped + 1
             Continue
         }
         Set hash = ..TextHash(text)
@@ -484,10 +606,10 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
                 }
                 // Same row, different text: its chunks describe text that no
                 // longer exists, so they are replaced rather than added to.
-                Do ..ClearDoc(priorDoc)
-                Set replaced = replaced + 1
+                Do stale.%Push(priorDoc)
             }
         }
+        Set embedded = embedded + 1
         // Chunk RETURNS the count and fills `pieces` by reference - assigning
         // its return over the array was what wiped it.
         Kill pieces
@@ -504,7 +626,27 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
                            "hash": (hash)})
         }
     }
+    Set c.lastRowId = lastRowId
+    // `done` is what counts against the row cap. On an incremental pass that is
+    // only the rows actually embedded: counting everything it skipped would make
+    // both the cap and the progress line meaningless.
+    Return {"err": (readErr), "rows": (rows.%Size()), "lastRowId": (lastRowId),
+            "texts": (texts), "meta": (meta), "stale": (stale), "unchanged": (unchanged),
+            "embedded": (embedded), "incremental": (incremental),
+            "done": ($Select(incremental || (texts.%Size() = 0): embedded, 1: rows.%Size()))}
+}
+
+/// Write one embedded slice and advance the cursor, then optionally extract the
+/// graph.
+ClassMethod Store(corpusId As %String, c As %DynamicObject, slice As %DynamicObject, vectors As %DynamicArray) As %String [ Internal ]
+{
+    Set texts = slice.texts, meta = slice.meta, incremental = slice.incremental
+    Set unchanged = slice.unchanged, replaced = slice.stale.%Size()
     If replaced {
+        Set sIter = slice.stale.%GetIterator()
+        While sIter.%GetNext(, .staleDoc) {
+            Do ..ClearDoc(staleDoc)
+        }
         // An entity left with no mentions at all is one the text no longer says.
         // Swept once per batch rather than once per row - it is a corpus-wide
         // query - and before extraction, which re-creates whatever is still true.
@@ -513,18 +655,12 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
     If texts.%Size() = 0 {
         // Nothing new in this slice. Still advance the cursor, or an incremental
         // pass over an unchanged table would read the same 32 rows for ever.
-        Do ..Advance(corpusId, lastRowId, 0, 0)
+        Do ..Advance(corpusId, slice.lastRowId, slice.done, 0)
         If incremental {
             Do ..Mark(corpusId, "running",
                 "scanning - " _ unchanged _ " row(s) already embedded and unchanged")
         }
         Return ""
-    }
-
-    Do ..Mark(corpusId, "running", "embedding " _ texts.%Size() _ " chunks")
-    Set err = ##class(DataIntegrator.KG.Embedder).Embed(texts, .vectors)
-    If err '= "" {
-        Return err
     }
 
     // Write docs and chunks
@@ -550,24 +686,15 @@ ClassMethod EmbedAndStore(corpusId As %String, c As %DynamicObject, rows As %Dyn
         Do chunkIds.%Push({"id": (chunkId), "text": (m.text), "label": (m.label)})
     }
 
-    // Count the rows this batch actually embedded. On an incremental pass a
-    // "rows ingested" that counted everything it skipped would make both the cap
-    // and the progress line meaningless.
-    Set embedded = 0, seen = ","
-    Set cIter = meta.%GetIterator()
-    While cIter.%GetNext(, .m) {
-        If seen '[ ("," _ m.key _ ",") {
-            Set seen = seen _ m.key _ ",", embedded = embedded + 1
-        }
-    }
-    Do ..Advance(corpusId, lastRowId, $Select(incremental: embedded, 1: rows.%Size()), chunkIds.%Size())
+    Do ..Advance(corpusId, slice.lastRowId, slice.done, chunkIds.%Size())
+    Do ..Mark(corpusId, "running", "embedding")
     If incremental {
         // chunksIngested is a running total that ClearDoc can take away from, so
         // on this path it is read back from the chunks rather than added up.
         Do ##class(DataIntegrator.Tools.Util).RunDML(
             "UPDATE ETLW_KG.Corpus SET chunksIngested = " _
             "(SELECT COUNT(*) FROM ETLW_KG.Chunk WHERE corpusRef = ?) WHERE %ID = ?", corpusId, corpusId)
-        Do ..Mark(corpusId, "running", "embedded " _ embedded _ " row(s)" _
+        Do ..Mark(corpusId, "running", "embedded " _ slice.embedded _ " row(s)" _
             $Select(replaced: " (" _ replaced _ " changed)", 1: "") _
             $Select(unchanged: ", skipped " _ unchanged _ " unchanged", 1: ""))
     }
@@ -844,10 +971,11 @@ ClassMethod UpsertEntity(corpusId As %String, name As %String, type As %String, 
 
 // ------------------------------------------------------------------ status
 
+/// Progress only: never overwrites a cancel that arrived while a batch was running.
 ClassMethod Mark(corpusId As %String, status As %String, detail As %String) [ Internal ]
 {
     Do ##class(DataIntegrator.Tools.Util).RunDML(
-        "UPDATE ETLW_KG.Corpus SET status = ?, statusDetail = ? WHERE %ID = ?",
+        "UPDATE ETLW_KG.Corpus SET status = ?, statusDetail = ? WHERE %ID = ? AND status <> 'cancelled'",
         status, $Extract(detail, 1, 1000), corpusId)
 }
 

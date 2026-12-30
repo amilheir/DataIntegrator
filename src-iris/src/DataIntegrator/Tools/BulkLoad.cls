@@ -122,11 +122,15 @@ ClassMethod SourceTableName(baseName As %String) As %String
 ///    the two cannot agree.
 ///
 /// Returns "" and leaves `newName` empty when the file is already loadable.
-ClassMethod NormalizeCsv(fileName As %String, separator As %String = ",", Output newName As %String, Output note As %String) As %String
+/// `directory` defaults to the dropzone; `outName` (default <name>.clean.csv)
+/// names the rewritten copy, and may even be the input itself.
+ClassMethod NormalizeCsv(fileName As %String, separator As %String = ",", Output newName As %String, Output note As %String, directory As %String = "", outName As %String = "") As %String
 {
     Set newName = "", note = ""
     Try {
-        Set path = ..#DROPZONE _ "/" _ fileName
+        Set dir = $ZStrip(directory, "<>W")
+        Set:dir="" dir = ..#DROPZONE
+        Set path = dir _ "/" _ fileName
         If '##class(%File).Exists(path) {
             Return "ERROR: file not found in dropzone: " _ fileName
         }
@@ -183,7 +187,9 @@ ClassMethod NormalizeCsv(fileName As %String, separator As %String = ",", Output
             Return ""
         }
 
-        Set newName = $Piece(fileName, ".", 1, $Length(fileName, ".") - 1) _ "_clean.csv"
+        // .clean.csv, so file listings and the arrival loader can skip it
+        Set newName = $Select(outName '= "": outName,
+            1: ##class(DataIntegrator.Tools.CsvRepair).BaseName(fileName) _ ##class(DataIntegrator.Tools.CsvRepair).#SUFFIX)
         // reopen for the rewrite pass and step over the header again
         Set in = ##class(%Stream.FileCharacter).%New()
         If $$$ISERR(in.LinkToFile(path)) {
@@ -192,7 +198,8 @@ ClassMethod NormalizeCsv(fileName As %String, separator As %String = ",", Output
         }
         Do in.ReadLine()
         Set out = ##class(%Stream.FileCharacter).%New()
-        Set out.Filename = ..#DROPZONE _ "/" _ newName
+        // through a temporary name: the output may be the very file being read
+        Set out.Filename = dir _ "/" _ newName _ ".tmp"
         Do out.WriteLine(names)
         Set rows = 0, dropped = 0
         While 'in.AtEnd {
@@ -246,8 +253,17 @@ ClassMethod NormalizeCsv(fileName As %String, separator As %String = ",", Output
         }
         Set sc = out.%Save()
         If $$$ISERR(sc) {
+            Set err = "ERROR: could not write " _ newName _ ": " _ $System.Status.GetErrorText(sc)
             Set newName = ""
-            Return "ERROR: could not write " _ newName _ ": " _ $System.Status.GetErrorText(sc)
+            Return err
+        }
+        // release both handles before the rename replaces what may be the input
+        Set in = "", out = ""
+        Do ##class(%File).Delete(dir _ "/" _ newName)
+        If '##class(%File).Rename(dir _ "/" _ newName _ ".tmp", dir _ "/" _ newName) {
+            Set err = "ERROR: could not write " _ newName
+            Set newName = ""
+            Return err
         }
         Set note = "rewrote " _ fileName _ " as " _ newName _ " (" _ rows _ " rows"
         If wrapped {
@@ -423,6 +439,10 @@ ClassMethod HasEmptyRows(path As %String, sep As %String) As %Boolean [ Internal
     While 'stream.AtEnd {
         Set line = $ZStrip(stream.ReadLine(), ">", $Char(13))
         If $ZStrip(line, "<>W") = "" {
+            Continue
+        }
+        // anything but separators, quotes and blanks is a value: not empty
+        If $Translate(line, sep _ """" _ $Char(9, 32), "") '= "" {
             Continue
         }
         Set nf = ##class(DataIntegrator.Tools.CsvProfiling).SplitAll(line, sep, .chk)

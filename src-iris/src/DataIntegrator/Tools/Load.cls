@@ -446,13 +446,26 @@ Method RunCsvArrivalLoadInner(runId As %String, baseName As %String, csvServerNa
         }
         While rs.Next() {
             Set fileName = rs.Get("ItemName")
+            // a repaired copy is not an arrival: its original already is one
+            If ##class(DataIntegrator.Tools.CsvRepair).IsDerived(fileName) {
+                Continue
+            }
             If $Data(^DataIntegrator.CsvProcessed(baseName, fileName)) {
                 Continue
             }
+            // Repair the arrival (encoding, separator, broken rows) and read the
+            // repaired copy; the original keeps its name as the processed key.
+            Set readFile = fileName
+            Set rerr = ##class(DataIntegrator.Tools.CsvRepair).Prepare(fileName, "/opt/irisbuild/dropzone", .cleanFile, .report)
+            If rerr '= "" {
+                Do files.%Push({"file": (fileName), "error": (rerr)})
+                Continue
+            }
+            Set:cleanFile'="" readFile = cleanFile
             // Remount the per-file foreign table
             Do $ClassMethod(util, "RunDDL", "DROP FOREIGN TABLE DATAINTEGRATOR." _ ftName)
             Set ddl = "CREATE FOREIGN TABLE DATAINTEGRATOR." _ ftName _ " (" _ columnDefs _ ")" _
-                      " SERVER DATAINTEGRATOR." _ csvServerName _ " FILE '" _ fileName _ "'" _
+                      " SERVER DATAINTEGRATOR." _ csvServerName _ " FILE '" _ readFile _ "'" _
                       " USING {""from"":{""file"":{""header"":1}}}"
             Set res = $ClassMethod(util, "RunDDL", ddl)
             If res '= "" {
@@ -471,7 +484,8 @@ Method RunCsvArrivalLoadInner(runId As %String, baseName As %String, csvServerNa
             Set ^DataIntegrator.CsvProcessed(baseName, fileName) = $ZDateTime($ZTimeStamp, 3, , 3)
             Set totalRows = totalRows + rows
             Set processed = processed + 1
-            Do files.%Push({"file": (fileName), "rows": (rows)})
+            Do files.%Push({"file": (fileName), "rows": (rows),
+                "repair": ($Select($IsObject($Get(report)): report.%Get("note", ""), 1: ""))})
             Do ##class(DataIntegrator.Model.Event).Append(runId, "node.status", "",
                 {"name": (fileName), "status": "succeeded", "rowCount": (rows)})
         }
@@ -953,6 +967,14 @@ Method RunTransformLoadInner(runId As %String, baseName As %String, transformSql
 Method RunPlan(runId As %String, baseName As %String, foreignTable As %String, mode As %String, wmColumn As %String = "", csvServer As %String = "", columnDefs As %String = "", transformSql As %String = "") As %String
 {
     Try {
+        // A CSV foreign table reads a repaired copy; bring it up to date with
+        // its original first, or a re-run reads yesterday's file.
+        If foreignTable '= "" {
+            Set rerr = ##class(DataIntegrator.Tools.CsvRepair).Refresh($Piece(foreignTable, ".", *))
+            If rerr '= "" {
+                Return rerr
+            }
+        }
         If mode = "bulk" {
             Set result = ##class(DataIntegrator.Tools.BulkLoad).RunBulkLoad(runId, baseName)
         } ElseIf transformSql '= "" {
@@ -1012,20 +1034,20 @@ ClassMethod GetFtColumns(foreignTable As %String, Output colList As %String, Out
         While rs.%Next() {
             Set name = rs.%GetData(1)
             Set dtype = $ZConvert(rs.%GetData(2), "L")
-            Set maxLen = rs.%GetData(3)
+            // Text is never sized from the foreign table's declared width: that
+            // width is a guess (CSV profiling, or 1 from the JDBC auto-import
+            // quirk) and a longer value fails the staging insert with -104.
+            // See Util.ODBCToDDL.
             Set sqlType = $Case(dtype,
                 "bigint": "BIGINT",
                 "integer": "INTEGER",
                 "smallint": "INTEGER",
-                // JDBC FT auto-import reports CHARACTER_MAXIMUM_LENGTH=1 for
-                // varchar (build 162 quirk) - treat <=1 as unknown
-                "varchar": "VARCHAR(" _ $Select(+maxLen > 1: maxLen, 1: 500) _ ")",
                 "timestamp": "TIMESTAMP",
                 "date": "DATE",
                 "numeric": "NUMERIC(18,4)",
                 "double": "DOUBLE",
                 "bit": "BIT",
-                : "VARCHAR(500)")
+                : ##class(DataIntegrator.Tools.Util).TextDDL())
             Set colList = colList _ $Select(colList = "": "", 1: ", ") _ name
             Set ddlDefs = ddlDefs _ $Select(ddlDefs = "": "", 1: ", ") _ name _ " " _ sqlType
         }

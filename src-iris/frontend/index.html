@@ -2507,6 +2507,22 @@ function syncBulkGraph() {
   renderGraph();
 }
 
+/* A CsvRepair report: the one-line note, then every row the repair had to
+   guess at, so a person can check those rows against the original file. */
+function repairHtml(rep) {
+  if (!rep || !rep.note) return "";
+  const flags = rep.flags || [];
+  let h = `<br><b>repair:</b> ${esc(rep.note)}`;
+  if (flags.length) {
+    h += `<details style="margin-top:.25rem"><summary style="cursor:pointer">` +
+      `${flags.length}${rep.flagsTruncated ? "+" : ""} flagged row(s)</summary>` +
+      `<div style="max-height:10rem;overflow:auto;font-size:.72rem">` +
+      flags.map(f => `line ${f.line} &middot; <code>${esc(f.key)}</code> &middot; ${esc(f.issue)}`).join("<br>") +
+      `</div></details>`;
+  }
+  return h;
+}
+
 async function wizardStepBulk() {
   wizGraphActive = true; graphFrozen = false; wiz.deployed = false;
   wguide("<b>Bulk load a file.</b> Upload a <b>CSV</b> or <b>XLSX</b> (converted to CSV on the server). " +
@@ -2524,6 +2540,7 @@ async function wizardStepBulk() {
          </span>
          <input class="b_file" type="file" accept=".csv,.xlsx" style="display:none">
        </label>
+       <label title="Fix encoding, separator, line breaks inside values and stray separators; repaired rows are flagged" style="font-size:.78rem;display:flex;gap:.3rem;align-items:center">Repair file <input class="b_repair" type="checkbox" checked style="width:auto"></label>
        <button class="b_up" style="font-family:var(--font);font-weight:700;font-size:.78rem;background:var(--teal-fill);color:var(--on-teal);border:1.5px solid var(--teal-fill);border-radius:7px;padding:.5rem 1rem;cursor:pointer;box-shadow:var(--shadow)">Upload &amp; inspect</button>
      </div>
      <span class="b_msg" style="font-size:.76rem;color:var(--ink-soft);width:100%"></span>
@@ -2551,6 +2568,7 @@ async function wizardStepBulk() {
         bulk: c.querySelector(".b_bulk").checked ? 1 : 0,
         header: c.querySelector(".b_header").checked ? 1 : 0,
         separator: c.querySelector(".b_delim").value || ",",
+        repair: c.querySelector(".b_repair").checked ? 1 : 0,
         pipelineName: wiz.pipelineName });
       const load = j.load || {};
       // finalize the flowchart (kept + snapshotted, like the transform path)
@@ -2620,7 +2638,8 @@ async function wizardStepBulk() {
       // stream the raw bytes (no size cap); name travels in a header
       const r = await fetch(wapi("/upload"), {
         method: "POST",
-        headers: { "X-Filename": f.name, "Content-Type": "application/octet-stream" },
+        headers: { "X-Filename": f.name, "Content-Type": "application/octet-stream",
+                   "X-Repair": card.querySelector(".b_repair").checked ? "1" : "0" },
         body: f
       });
       const j = await r.json();
@@ -2633,11 +2652,15 @@ async function wizardStepBulk() {
       card.querySelector(".b_base").value = wiz.targetBase;
       const cols = card.querySelector(".b_cols");
       cols.dataset.defs = wiz.bulkDefs;
-      cols.innerHTML = `<b>columns:</b> ${esc(wiz.bulkDefs)}` + (j.note ? `<br>${esc(j.note)}` : "");
+      // the repair note is shown with its flagged rows, not twice
+      const otherNote = j.repair && j.repair.note ? (j.note || "").replace(j.repair.note, "").replace(/^; |; $/g, "") : j.note;
+      cols.innerHTML = `<b>columns:</b> ${esc(wiz.bulkDefs)}` + (otherNote ? `<br>${esc(otherNote)}` : "") +
+        repairHtml(j.repair);
       card.querySelector(".b_form").style.display = "block";
       msg.textContent = "ready - review columns and deploy.";
       // seed the live flowchart
-      wiz.bulk = true; wiz.bulkStrategy = "full"; wiz.bulkDelim = ",";
+      wiz.bulk = true; wiz.bulkStrategy = "full"; wiz.bulkDelim = j.separator || ",";
+      card.querySelector(".b_delim").value = wiz.bulkDelim === "\t" ? "\\t" : wiz.bulkDelim;
       syncBulkGraph();
     } catch (err) { msg.classList.remove("busyspin"); msg.textContent = "upload failed."; }
   };
@@ -2680,8 +2703,13 @@ function wizardStep3(items) {
     // No "Skip (already mounted)" here any more: it existed to jump straight
     // into the transform step, and mounting no longer leads there. Tables that
     // are already mounted show up on the ETL Interop tab on their own.
-    `<div class="wrow" style="max-height:12rem;overflow:auto;display:flex;flex-direction:column;gap:.25rem">${rows}</div>`,
+    `<div class="wrow" style="max-height:12rem;overflow:auto;display:flex;flex-direction:column;gap:.25rem">${rows}</div>` +
+    (wiz.mode === "csv"
+      ? `<label class="wrow" title="Fix encoding, separator, line breaks inside values and stray separators; the table reads a repaired copy, the original is untouched" style="font-size:.78rem;display:flex;gap:.3rem;align-items:center">Repair files <input class="m_repair" type="checkbox" checked style="width:auto"></label>`
+      : ""),
     "Save & mount", async c => {
+      const repair = wiz.mode === "csv" && c.querySelector(".m_repair").checked ? 1 : 0;
+      const repairs = [];
       const picked = [...c.querySelectorAll(".m_pick:checked")];
       if (!picked.length) { alert("Tick at least one " + (wiz.mode === "csv" ? "file" : "table") + "."); throw new Error("none"); }
       const mounted = [], failed = [];
@@ -2691,9 +2719,11 @@ function wizardStep3(items) {
         try {
           if (wiz.mode === "csv") {
             const det = await wpost("/table-details", { mode: "csv", fileName: src,
-              directory: wiz.csvDir || "" });
+              directory: wiz.csvDir || "", repair });
             await wpost("/mount", { mode: "csv", localName: local, serverName: wiz.serverName,
-              fileName: src, columnDefs: det.types.columnDefs });
+              fileName: det.preparedFile || src, sourceFile: src, repair,
+              columnDefs: det.types.columnDefs });
+            if (det.repair && det.repair.note) repairs.push(det.repair);
           } else {
             const [sch, tbl] = src.split(".");
             await wpost("/mount", { mode: "jdbc", localName: local, serverName: wiz.serverName,
@@ -2707,7 +2737,8 @@ function wizardStep3(items) {
       wiz.localName = mounted[0];
       wrecap(`Mounted ${mounted.map(m => "<b>DATAINTEGRATOR." + esc(m) + "</b>").join(", ")}` +
         (failed.length ? ` (failed: ${failed.map(esc).join(", ")})` : "") +
-        `. The data stays at the source; IRIS queries it in place.`);
+        `. The data stays at the source; IRIS queries it in place.` +
+        repairs.map(repairHtml).join(""));
       // Data Sources ends here. Mounting is standing configuration, not the
       // first step of building an ETL, so there is nothing to continue into.
       await refreshTables();
@@ -5624,8 +5655,9 @@ function kgDuration(seconds) {
   return `${(seconds / 3600).toFixed(1)} hours`;
 }
 
-/* The batch loop. Every iteration is one server call that commits, so Stop is
-   instant and a failure costs one batch rather than the run. The animation is
+/* The run loop. One server call works through batches for ~20 s, committing
+   each, while the status is polled for progress. Stop cancels the corpus, which
+   the server notices between batches; a failure costs one batch, not the run. The animation is
    not decoration: embedding a batch is silent server-side work with no
    intermediate output, so without it a slow batch is indistinguishable from a
    hang. */
@@ -5641,10 +5673,50 @@ function kgStepRun() {
   const prog = card.querySelector(".kg_prog");
   const bar = card.querySelector(".kgbar");
   const fill = card.querySelector(".kgbarfill");
-  card.querySelector(".kg_stop").onclick = e => { e.preventDefault(); KG.stop = true; };
+  card.querySelector(".kg_stop").onclick = e => {
+    e.preventDefault(); KG.stop = true;
+    kgCall(`corpus/${KG.corpusId}/cancel`, {}).catch(() => {});
+  };
 
   KG.stop = false; KG.running = true;
   const started = Date.now();
+  const paint = s => {
+    KG.corpus = s;
+    const secs = (Date.now() - started) / 1000;
+    const rate = s.rowsIngested ? (s.rowsIngested / secs).toFixed(1) : "0";
+    // An incremental pass has no meaningful denominator: it embeds however
+    // many rows turn out to be new, and mostly scans. A bar filling towards
+    // the row CAP would read as progress towards a number nobody wants to
+    // reach, so there is no bar on that path.
+    const inc = s.ingestMode === "incremental";
+    bar.style.display = inc ? "none" : "";
+    const pct = s.rowsRequested ? Math.min(100, (s.rowsIngested / s.rowsRequested) * 100) : 0;
+    fill.style.width = pct + "%";
+    prog.innerHTML =
+      (inc ? `<b>${s.rowsIngested}</b> new or changed rows embedded &middot; `
+           : `<b>${s.rowsIngested}</b> of ${s.rowsRequested} rows &middot; `) +
+      `<b>${s.chunksIngested}</b> chunks` +
+      `${s.entities ? ` &middot; <b>${s.entities}</b> entities, ${s.relationships} relationships` : ""}<br>` +
+      `<span class="w_details"><span class="kgpulse">${esc(s.statusDetail || "")}</span> &middot; ` +
+      `${rate} rows/sec &middot; ${kgDuration(secs)} elapsed</span>`;
+  };
+  // Resolves with the call's result; paints the live status until then.
+  const runCall = async () => {
+    let live = true;
+    const call = kgCall(`corpus/${KG.corpusId}/run`, {}).finally(() => { live = false; });
+    (async () => {
+      while (live) {
+        await new Promise(r => setTimeout(r, 2000));
+        if (!live) return;
+        try {
+          const r = await fetch(api(`/kg/corpus/${KG.corpusId}`));
+          const s = await r.json();
+          if (live && !s.error) paint(s);
+        } catch (e) {}
+      }
+    })();
+    return call;
+  };
   (async () => {
     try {
       for (;;) {
@@ -5653,25 +5725,9 @@ function kgStepRun() {
           prog.innerHTML = "<b>Stopped.</b> What was embedded is kept.";
           break;
         }
-        const s = await kgCall(`corpus/${KG.corpusId}/run`, {});
-        KG.corpus = s;
-        const secs = (Date.now() - started) / 1000;
-        const rate = s.rowsIngested ? (s.rowsIngested / secs).toFixed(1) : "0";
-        // An incremental pass has no meaningful denominator: it embeds however
-        // many rows turn out to be new, and mostly scans. A bar filling towards
-        // the row CAP would read as progress towards a number nobody wants to
-        // reach, so there is no bar on that path.
-        const inc = s.ingestMode === "incremental";
-        bar.style.display = inc ? "none" : "";
-        const pct = s.rowsRequested ? Math.min(100, (s.rowsIngested / s.rowsRequested) * 100) : 0;
-        fill.style.width = pct + "%";
-        prog.innerHTML =
-          (inc ? `<b>${s.rowsIngested}</b> new or changed rows embedded &middot; `
-               : `<b>${s.rowsIngested}</b> of ${s.rowsRequested} rows &middot; `) +
-          `<b>${s.chunksIngested}</b> chunks` +
-          `${s.entities ? ` &middot; <b>${s.entities}</b> entities, ${s.relationships} relationships` : ""}<br>` +
-          `<span class="w_details"><span class="kgpulse">${esc(s.statusDetail || "")}</span> &middot; ` +
-          `${rate} rows/sec &middot; ${kgDuration(secs)} elapsed</span>`;
+        const s = await runCall();
+        paint(s);
+        if (KG.stop) continue;
         if (s.entities) await0(kgDrawGraph());
         if (s.done) {
           prog.innerHTML += `<br><b>${esc(s.status)}.</b>`;

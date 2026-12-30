@@ -30,7 +30,22 @@ ClassMethod Embed(texts As %DynamicArray, Output vectors As %DynamicArray) As %S
             Return ""
         }
         If texts.%Size() > ..#MAXBATCH {
-            Return "batch of " _ texts.%Size() _ " exceeds the maximum of " _ ..#MAXBATCH
+            // 32 long rows can chunk into far more texts than one request takes
+            Set part = []
+            For i = 0:1:(texts.%Size() - 1) {
+                Do part.%Push(texts.%Get(i))
+                If (part.%Size() = ..#MAXBATCH) || (i = (texts.%Size() - 1)) {
+                    Set err = ..Embed(part, .partVectors)
+                    If err '= "" {
+                        Return err
+                    }
+                    For k = 0:1:(partVectors.%Size() - 1) {
+                        Do vectors.%Push(partVectors.%Get(k))
+                    }
+                    Set part = []
+                }
+            }
+            Return ""
         }
         Set err = ##class(DataIntegrator.KG.Setup).EmbedEndpoint(.baseUrl, .model)
         If err '= "" {
@@ -87,12 +102,7 @@ ClassMethod Embed(texts As %DynamicArray, Output vectors As %DynamicArray) As %S
 /// No brackets: TO_VECTOR takes a bare list.
 ClassMethod ToVectorString(arr As %DynamicArray) As %String [ Internal ]
 {
-    Set out = ""
-    Set iter = arr.%GetIterator()
-    While iter.%GetNext(, .value) {
-        Set out = out _ $Select(out = "": "", 1: ",") _ value
-    }
-    Return out
+    Return $Extract(arr.%ToJSON(), 2, *-1)
 }
 
 /// Embed one string; convenience for a search query, where there is nothing to

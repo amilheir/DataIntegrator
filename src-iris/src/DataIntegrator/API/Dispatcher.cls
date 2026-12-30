@@ -1532,6 +1532,8 @@ ClassMethod WizardOptions() As %Status
         Set frs = ##class(%ResultSet).%New("%File:FileSet")
         If $$$ISOK(frs.Execute("/opt/irisbuild/dropzone", "*.csv")) {
             While frs.Next() {
+                // repaired copies are an implementation detail, not sources
+                Continue:##class(DataIntegrator.Tools.CsvRepair).IsDerived(frs.Get("ItemName"))
                 Do csvFiles.%Push(frs.Get("ItemName"))
             }
         }
@@ -1658,11 +1660,22 @@ ClassMethod WizardTableDetails(runId As %String) As %Status
     Try {
         Set body = ..ReadBody()
         If $ZConvert(body.mode, "L") = "csv" {
+            // Profile the REPAIRED copy: it is what the foreign table will be
+            // mounted over, so its columns are the ones that must be inferred.
+            Set fileName = body.fileName, report = ""
+            If +body.%Get("repair", 1) {
+                Set err = ..PrepareCsv(fileName, body.%Get("directory", ""), 1, .fileName, , , .report)
+                If err '= "" {
+                    Return ..WriteError($Extract(err, 8, *))
+                }
+            }
             Set csv = ##class(DataIntegrator.Tools.CsvProfiling).%New()
             Do csv.SetDirectory(body.%Get("directory", ""))
-            Set inspect = csv.InspectCsv(body.fileName, 3)
-            Set infer = csv.InferCsvTypes(body.fileName)
+            Set inspect = csv.InspectCsv(fileName, 3)
+            Set infer = csv.InferCsvTypes(fileName)
             Set out = {}
+            Set out.preparedFile = fileName
+            Set:$IsObject(report) out.repair = report
             Try {
                 Set out.inspect = ##class(%DynamicObject).%FromJSON(inspect)
             } Catch {
@@ -1727,15 +1740,32 @@ ClassMethod WizardMount(runId As %String) As %Status
         Set body = ..ReadBody()
         Set ft = ##class(DataIntegrator.Tools.ForeignTable).%New()
         If $ZConvert(body.mode, "L") = "csv" {
+            // The table is mounted over the repaired copy. /table-details has
+            // usually prepared it already (fileName is then *.clean.csv and
+            // sourceFile the original); a direct call is prepared here.
+            Set fileName = body.fileName
+            Set source = body.%Get("sourceFile", fileName)
+            Set dir = ##class(DataIntegrator.Tools.ForeignTable).ForeignServerTarget(body.serverName, .wrapper)
+            If +body.%Get("repair", 1) && '##class(DataIntegrator.Tools.CsvRepair).IsDerived(fileName) {
+                Set err = ..PrepareCsv(fileName, dir, 1, .fileName)
+                If err '= "" {
+                    Return ..WriteError($Extract(err, 8, *))
+                }
+            }
             Set defs = body.%Get("columnDefs", "")
             If defs = "" {
                 Set csv = ##class(DataIntegrator.Tools.CsvProfiling).%New()
-                Set infer = ..ParseOr(csv.InferCsvTypes(body.fileName))
+                Do csv.SetDirectory(dir)
+                Set infer = ..ParseOr(csv.InferCsvTypes(fileName))
                 If $IsObject(infer) {
                     Set defs = infer.columnDefs
                 }
             }
-            Set res = ft.CreateForeignTableCsv(runId, body.localName, body.serverName, body.fileName, defs, 1)
+            Set res = ft.CreateForeignTableCsv(runId, body.localName, body.serverName, fileName, defs, 1)
+            // so a re-run re-prepares the copy when the original changes
+            If ($Extract(res, 1, 5) '= "ERROR") && (fileName '= source) {
+                Do ##class(DataIntegrator.Tools.CsvRepair).Remember(body.localName, dir, source, fileName)
+            }
         } ElseIf $ZConvert(body.mode, "L") = "odbc" {
             Set schema = body.%Get("schemaName", "public")
             Set pk = body.%Get("primaryKeys", "")
@@ -2254,22 +2284,25 @@ ClassMethod WizardUpload(runId As %String) As %Status
             Set csvFile = conv
             Set note = "converted " _ fn _ " -> " _ csvFile
         }
-        // Repair the file shapes the loader cannot read (whole-line quoting,
-        // header names that are not identifiers) BEFORE inferring columns, so
-        // the inferred names and the file's header agree - they must, because
-        // LOAD DATA matches them by name.
-        Set nerr = ##class(DataIntegrator.Tools.BulkLoad).NormalizeCsv(csvFile, ",", .cleanFile, .cleanNote)
-        If $Extract(nerr, 1, 5) = "ERROR" {
-            Return ..WriteError($Extract(nerr, 8, *))
+        // Repair the file BEFORE inferring columns, so the inferred names and
+        // the file's header agree - they must, because LOAD DATA matches them
+        // by name. X-Repair: 0 turns off the full repair (encoding, separator,
+        // broken rows) and keeps only the header/timestamp normalisation.
+        Set repair = (%request.GetCgiEnv("HTTP_X_REPAIR") '= "0")
+        Set err = ..PrepareCsv(csvFile, "", repair, .useFile, .sep, .cleanNote, .report)
+        If err '= "" {
+            Return ..WriteError($Extract(err, 8, *))
         }
-        If cleanFile '= "" {
-            Set csvFile = cleanFile
+        Set csvFile = useFile
+        If cleanNote '= "" {
             Set note = note _ $Select(note = "": "", 1: "; ") _ cleanNote
         }
         Set inf = ..ParseOr(##class(DataIntegrator.Tools.BulkLoad).InferColumns(csvFile))
         Set out = {}
         Set out.csvFile = csvFile
         Set out.note = note
+        Set out.separator = sep
+        Set:$IsObject(report) out.repair = report
         If $IsObject(inf) {
             Set out.columnDefs = inf.columnDefs
             Set out.columns = inf.columns
@@ -2278,6 +2311,38 @@ ClassMethod WizardUpload(runId As %String) As %Status
     } Catch ex {
         Return ..WriteError(ex.DisplayString())
     }
+}
+
+/// Make a CSV loadable. With `repair`, CsvRepair rewrites it as UTF-8, comma
+/// separated, with broken rows fixed and flagged in `report`. Without, only
+/// NormalizeCsv runs, in the file's own separator. `useFile` is the file to
+/// load from and `sep` its separator. Returns "" or "ERROR: ...".
+ClassMethod PrepareCsv(fileName As %String, directory As %String, repair As %Boolean, Output useFile As %String, Output sep As %String, Output note As %String, Output report As %DynamicObject) As %String [ Internal ]
+{
+    Set useFile = fileName, sep = ",", note = "", report = ""
+    If repair {
+        Set err = ##class(DataIntegrator.Tools.CsvRepair).Prepare(fileName, directory, .out, .report)
+        If err '= "" {
+            Return err
+        }
+        Set:out'="" useFile = out
+        Set note = report.%Get("note", "")
+        Return ""
+    }
+    // Use the file's own separator: assuming "," turned a pipe-separated
+    // header into ONE column and cut every row at its first comma.
+    Set dir = $Select($ZStrip(directory, "<>W") = "": "/opt/irisbuild/dropzone", 1: $ZStrip(directory, "<>W"))
+    Set hs = ##class(%Stream.FileCharacter).%New()
+    If $$$ISOK(hs.LinkToFile(dir _ "/" _ fileName)) && 'hs.AtEnd {
+        Set sep = ##class(DataIntegrator.Tools.CsvProfiling).DetectSeparator(hs.ReadLine())
+    }
+    Set hs = ""
+    Set err = ##class(DataIntegrator.Tools.BulkLoad).NormalizeCsv(fileName, sep, .cleanFile, .note, dir)
+    If $Extract(err, 1, 5) = "ERROR" {
+        Return err
+    }
+    Set:cleanFile'="" useFile = cleanFile
+    Return ""
 }
 
 /// Build target, validate + first-load a file via LOAD [BULK] DATA, add it to
@@ -2298,10 +2363,17 @@ ClassMethod WizardBulkDeploy(runId As %String) As %Status
         // a file dropped into the dropzone by hand), so repair it here too.
         // NormalizeCsv is a no-op on a file that is already loadable.
         Set normalizeNote = ""
-        Set nerr = ##class(DataIntegrator.Tools.BulkLoad).NormalizeCsv(fileName, separator, .cleanFile, .cleanNote)
-        If ($Extract(nerr, 1, 5) '= "ERROR") && (cleanFile '= "") {
-            Set fileName = cleanFile
-            Set normalizeNote = cleanNote
+        If +body.%Get("repair", 1) {
+            // a no-op on a file /upload already prepared (*.clean.csv)
+            If (..PrepareCsv(fileName, "", 1, .cleanFile, .cleanSep, .cleanNote) = "") && (cleanFile '= fileName) {
+                Set fileName = cleanFile, separator = cleanSep, normalizeNote = cleanNote
+            }
+        } Else {
+            Set nerr = ##class(DataIntegrator.Tools.BulkLoad).NormalizeCsv(fileName, separator, .cleanFile, .cleanNote)
+            If ($Extract(nerr, 1, 5) '= "ERROR") && (cleanFile '= "") {
+                Set fileName = cleanFile
+                Set normalizeNote = cleanNote
+            }
         }
         Set res = ##class(DataIntegrator.Tools.BulkLoad).Deploy(runId, base, fileName, columnDefs, strategy, bulk, header, separator)
         If $Extract(res, 1, 5) = "ERROR" {

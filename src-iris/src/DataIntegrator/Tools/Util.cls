@@ -495,7 +495,7 @@ ClassMethod GetSelectColumns(sql As %String, Output ddlDefs As %String, Output c
 /// Types are deliberately GENEROUS: transform outputs are often expression
 /// columns (UPPER, COALESCE, SUM, CASE) whose JDBC-reported precision/scale is
 /// unreliable (e.g. a computed VARCHAR reports precision 1). Over-sizing the
-/// target column is harmless in IRIS; under-sizing silently truncates data.
+/// target column is harmless in IRIS; under-sizing fails the load (SQLCODE -104).
 ClassMethod ODBCToDDL(odbc As %Integer, precision As %Integer, scale As %Integer) As %String [ Internal ]
 {
     // integer family
@@ -535,16 +535,25 @@ ClassMethod ODBCToDDL(odbc As %Integer, precision As %Integer, scale As %Integer
     If (odbc = 93) || (odbc = 11) {
         Return "TIMESTAMP"
     }
-    // character/other -> generous VARCHAR (reported precision is unreliable for
-    // expressions, so never go below 4000 to avoid truncation)
-    Set len = +precision
-    If (len < 4000) {
-        Set len = 4000
-    }
-    If (len > 32000) {
-        Set len = 32000
-    }
-    Return "VARCHAR(" _ len _ ")"
+    // character/other -> the widest VARCHAR IRIS allows. The reported precision
+    // describes the SOURCE's declared width, not the data: a CSV foreign table
+    // is sized from the rows profiled at mount time, and a longer value arriving
+    // later passes through the foreign table unchecked. Sizing staging from it
+    // (clamped 4000..32000) failed in production on a long article body:
+    //   SQLCODE -104: Field '..._delta.texto' (value 'Título: ...') failed validation
+    // MAXLEN is only a validation bound in IRIS - it costs no storage - so the
+    // maximum is the one width that cannot reject a real value.
+    Return ..TextDDL()
+}
+
+/// Maximum length of an IRIS string (long strings enabled, the default).
+Parameter TEXTMAXLEN = 3641144;
+
+/// DDL type for a text column in a layer table: always the IRIS maximum, so a
+/// value longer than the source declared never fails the load.
+ClassMethod TextDDL() As %String
+{
+    Return "VARCHAR(" _ ..#TEXTMAXLEN _ ")"
 }
 
 /// Record a DAG node + node.created event (shared by DDL tools).

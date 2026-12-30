@@ -13,3 +13,4 @@ node_modules/
 *.key
 mds/
 src-iris/dropzone/
+src-iris/docs

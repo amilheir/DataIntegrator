@@ -3,6 +3,12 @@
 # private web server (WebServer=0, no CSP binaries). Fixes the three known
 # webgateway bugs: CSP.ini init race, missing [LOCAL] credentials, and the
 # CSP On (not SetHandler) Apache directive.
+
+# A stopped-then-started container keeps the last run's apache2.pid. If that
+# PID belongs to some other process at startup, Apache assumes it is already
+# running and never starts: no HTTP on :80, container "unhealthy".
+rm -f /var/run/apache2/apache2.pid
+
 /startWebGateway &
 
 # Bug 1: CSP.ini is written asynchronously — wait before patching
